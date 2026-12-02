@@ -1,0 +1,157 @@
+diff --git a/CIC_DecimationV2.srcs/sources_1/new/integrator.v b/CIC_DecimationV2.srcs/sources_1/new/integrator.v
+--- a/CIC_DecimationV2.srcs/sources_1/new/integrator.v
++++ b/CIC_DecimationV2.srcs/sources_1/new/integrator.v
+@@ -1,10 +1,21 @@
+-// -----------------------------------------------------------------------------
+-// integrator.v
+-// CIC integrator cascade with one registered pipeline stage per integrator.
+-//
+-// Each input sample is accumulated by stage 0, then propagated through stages
+-// 1..N-1 on successive clocks. valid_pipe keeps each sample aligned with its
+-// corresponding data value. The pipeline accepts one sample per clock.
+-//
+-// Arithmetic is WIDTH-bit two's-complement modular arithmetic (wrap-around).
+-// -----------------------------------------------------------------------------
++// -----------------------------------------------------------------------------
++// File: integrator.v
++// Description:
++//   N-stage CIC integrator cascade. Each integrator is implemented as a
++//   registered pipeline stage, forming the high-rate section of the CIC filter.
++//
++// Parameters:
++//   N     - Number of cascaded integrator stages.
++//   WIDTH - Signed data width used by every stage.
++//
++// Interface and timing:
++//   valid_in qualifies an input sample and acts as the update enable for stage 0.
++//   Each following stage updates only when its corresponding valid_pipe bit is
++//   asserted. valid_pipe keeps the sample-valid indication aligned with data.
++//   valid_out is asserted when the sample has propagated through all N stages.
++//
++// Reset and arithmetic:
++//   rst_n is an active-low asynchronous reset for all state and valid registers.
++//   All additions use WIDTH-bit two's-complement modular arithmetic. Overflow
++//   wraps around; no saturation logic is implemented.
++// -----------------------------------------------------------------------------
+diff --git a/CIC_DecimationV2.srcs/sources_1/new/decimator.v b/CIC_DecimationV2.srcs/sources_1/new/decimator.v
+--- a/CIC_DecimationV2.srcs/sources_1/new/decimator.v
++++ b/CIC_DecimationV2.srcs/sources_1/new/decimator.v
+@@ -1,10 +1,18 @@
+-// -----------------------------------------------------------------------------
+-// decimator.v
+-// Counts valid input samples and emits one registered output sample for every
+-// R accepted input samples.
+-//
+-// data_out is captured on the same clock edge that accepts the R-th sample.
+-// valid_out is asserted for one clock period after that edge. Capturing data
+-// together with valid prevents a later upstream update from changing the sample
+-// seen by the following Comb stage.
+-// -----------------------------------------------------------------------------
++// -----------------------------------------------------------------------------
++// File: decimator.v
++// Description:
++//   Integer-rate decimator. It counts accepted input samples and captures one
++//   output sample for every R valid input samples.
++//
++// Parameters:
++//   R     - Decimation factor (number of valid input samples per output sample).
++//   WIDTH - Signed data width at the decimator input and output.
++//
++// Interface and timing:
++//   sample_count advances only when valid_in is asserted. On the R-th accepted
++//   sample, data_out is registered and valid_out is asserted for one clock cycle.
++//   Data and its valid pulse are captured together for the downstream Comb stage.
++//
++// Reset:
++//   rst_n is an active-low asynchronous reset for the counter and output registers.
++// -----------------------------------------------------------------------------
+diff --git a/CIC_DecimationV2.srcs/sources_1/new/comb.v b/CIC_DecimationV2.srcs/sources_1/new/comb.v
+--- a/CIC_DecimationV2.srcs/sources_1/new/comb.v
++++ b/CIC_DecimationV2.srcs/sources_1/new/comb.v
+@@ -1,14 +1,23 @@
+-// -----------------------------------------------------------------------------
+-// comb.v
+-// CIC Comb cascade with one registered pipeline stage per Comb section.
+-//
+-// Each section computes:
+-//     y_stage[n] = x_stage[n] - x_stage[n-M]
+-//
+-// Every section has its own M-sample delay line. valid_pipe transports the
+-// sample-valid pulse through the registered Comb stages. Each stage therefore
+-// processes the current sample from the preceding stage, not its previous
+-// sample's value.
+-//
+-// Arithmetic is WIDTH-bit two's-complement modular arithmetic (wrap-around).
+-// -----------------------------------------------------------------------------
++// -----------------------------------------------------------------------------
++// File: comb.v
++// Description:
++//   N-stage CIC Comb cascade. Each Comb section is a registered pipeline stage
++//   and implements the difference equation:
++//       y_stage[n] = x_stage[n] - x_stage[n-M]
++//
++// Parameters:
++//   N     - Number of cascaded Comb stages.
++//   M     - Differential delay, measured in valid input samples.
++//   WIDTH - Signed data width used by every stage and delay element.
++//
++// Interface and timing:
++//   valid_in qualifies a new input sample. Each stage updates its data register
++//   and its own M-sample delay line only when the corresponding valid is asserted.
++//   valid_pipe transports the valid pulse through the N registered stages so
++//   each stage processes the matching sample from the preceding stage.
++//
++// Reset and arithmetic:
++//   rst_n is an active-low asynchronous reset for the pipeline and delay storage.
++//   All subtractions use WIDTH-bit two's-complement modular arithmetic. Overflow
++//   wraps around; no saturation logic is implemented.
++// -----------------------------------------------------------------------------
+diff --git a/CIC_DecimationV2.srcs/sources_1/new/cic_decimator.v b/CIC_DecimationV2.srcs/sources_1/new/cic_decimator.v
+--- a/CIC_DecimationV2.srcs/sources_1/new/cic_decimator.v
++++ b/CIC_DecimationV2.srcs/sources_1/new/cic_decimator.v
+@@ -1,17 +1,28 @@
+-// -----------------------------------------------------------------------------
+-// cic_decimator.v
+-// Top-level Nth-order CIC decimator using registered Integrator and Comb
+-// pipeline stages (Option B).
+-//
+-// Default configuration:
+-//   N=4, R=16, M=1, W_IN=12, W_OUT=12
+-//   f_clk=100 MHz, f_sample=1 MHz (input valid every 100 clocks)
+-//   f_out=62.5 kHz
+-//
+-// Internal arithmetic width:
+-//   W_INT = W_IN + N*ceil(log2(R*M))
+-//
+-// Output scaling preserves the previous project's convention: take the most
+-// significant W_OUT bits of the full-width Comb result. No rounding or
+-// saturation is performed.
+-// -----------------------------------------------------------------------------
++// -----------------------------------------------------------------------------
++// File: cic_decimator.v
++// Description:
++//   Top-level Nth-order CIC decimator using the fully registered Option B
++//   architecture: Integrator -> Decimator -> Comb.
++//
++// Parameters:
++//   N     - CIC order and number of Integrator/Comb stages.
++//   R     - Integer decimation factor.
++//   M     - Comb differential delay, in output samples.
++//   W_IN  - Signed input sample width.
++//   W_OUT - Signed output sample width after MSB truncation.
++//
++// Default configuration:
++//   N=4, R=16, M=1, W_IN=12, W_OUT=12, giving W_INT=28.
++//   f_clk=100 MHz; f_sample=1 MHz (valid_in once every 100 clocks);
++//   f_out=62.5 kHz.
++//
++// Internal width and output scaling:
++//   W_INT = W_IN + N*$clog2(R*M), as implemented by W_GROWTH below.
++//   The full-width Comb result is reduced to W_OUT bits by selecting its most
++//   significant bits. With the default parameters this is comb_data[27:16].
++//   The slice performs truncation only: no rounding or saturation is applied.
++//
++// Reset and interface:
++//   rst_n is an active-low asynchronous reset. valid_in qualifies input samples;
++//   the valid signals between blocks enable the corresponding pipeline updates.
++// -----------------------------------------------------------------------------
