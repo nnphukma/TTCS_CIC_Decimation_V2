@@ -3,7 +3,7 @@ module signal_rom #(
     parameter ADDR_WIDTH = 14,
     parameter DATA_WIDTH = 12,
     parameter ROM_DEPTH  = 10000,
-    parameter INIT_FILE  = "stimulus_sine.mem"
+    parameter INIT_FILE = "rom_sine_100Hz.mem"
 ) (
     input  wire clk,
     input  wire rst_n,
