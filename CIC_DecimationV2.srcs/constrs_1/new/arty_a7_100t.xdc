@@ -19,6 +19,3 @@ set_property -dict { PACKAGE_PIN D10 IOSTANDARD LVCMOS33 } [get_ports { uart_tx 
 
 ## 4. Optional: LED0 for status indication
 ## LED0: H5
-#set_property -dict { PACKAGE_PIN H5 IOSTANDARD LVCMOS33 } [get_ports { led0 }]
-## USB-UART TX: FPGA -> PC
-set_property -dict { PACKAGE_PIN D10 IOSTANDARD LVCMOS33 } [get_ports { uart_tx }

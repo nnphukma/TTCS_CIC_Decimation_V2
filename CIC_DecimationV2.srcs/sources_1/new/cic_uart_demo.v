@@ -1,7 +1,10 @@
 
 `timescale 1ns / 1ps
 
-module cic_uart_demo (
+module cic_uart_demo #(
+    parameter integer CLK_FREQ  = 100_000_000,
+    parameter integer BAUD_RATE = 115200
+) (
     input  wire clk,
     output wire uart_tx
 );
@@ -121,8 +124,24 @@ module cic_uart_demo (
     end
 
     // =========================================================
-    // 6. UART (will be implemented in a later stage)
+    // 6. UART Packet Formatter and Transmitter
     // =========================================================
-    assign uart_tx = 1'b1;
+    wire packet_busy;
+    wire sample_overrun;
+
+    uart_packet_tx #(
+        .CLK_FREQ  (CLK_FREQ),
+        .BAUD_RATE (BAUD_RATE)
+    ) u_uart_packet_tx (
+        .clk            (clk),
+        .rst_n          (rst_n),
+
+        .sample_valid   (sample_valid),
+        .sample_data    (sample_data),
+
+        .uart_tx        (uart_tx),
+        .packet_busy    (packet_busy),
+        .sample_overrun (sample_overrun)
+    );
 
 endmodule
