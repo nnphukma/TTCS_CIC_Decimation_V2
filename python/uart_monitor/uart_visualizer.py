@@ -8,7 +8,7 @@ DATA is a signed 16-bit value sign-extended from the CIC's 12-bit output.
 CHECKSUM is XOR of the first four bytes.
 
 The serial reader runs in a background thread. Tkinter and Matplotlib updates
-run only on the main GUI thread.
+run only on the main GUI thread.& .\.venv\Scripts\python.exe .\main.py
 """
 
 from __future__ import annotations
