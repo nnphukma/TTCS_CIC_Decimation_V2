@@ -1,4 +1,4 @@
-# CIC Decimation Filter on FPGA (with UART Demo)
+# CIC Decimation Filter on FPGA 
 
 Thiết kế và kiểm chứng bộ lọc giảm tần **CIC (Cascaded Integrator–Comb)** bằng Verilog HDL trên FPGA Artix-7, đi kèm mô hình tham chiếu Python Golden Model, kiểm thử Vivado XSim ba cấp độ và bản demo truyền sóng thời gian thực qua UART (`branch UART`).
 
