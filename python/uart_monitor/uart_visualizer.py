@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-time CIC UART visualizer.
+"""Real-time CIC UART DSP visualizer.
 
 Receives packets using the CIC_DecimationV2 protocol:
     A5 5A DATA_LOW DATA_HIGH CHECKSUM
@@ -7,13 +7,21 @@ Receives packets using the CIC_DecimationV2 protocol:
 DATA is a signed 16-bit value sign-extended from the CIC's 12-bit output.
 CHECKSUM is XOR of the first four bytes.
 
+Features:
+- Real-time CIC system telemetry: Fs_in, Fs_out CIC, UART stream rate, link load, uptime
+- Real-time DSP signal measurements: fundamental frequency (Hann FFT + parabolic interpolation),
+  Peak / Min-Max amplitude, RMS, DC offset
+- Dual-pane visualization: time-domain waveform + live frequency-domain FFT spectrum (dBFS)
+- Interactive controls: Time window selector, Show live FFT, Auto-scale Y, Pause/Resume, Clear plot
+
 The serial reader runs in a background thread. Tkinter and Matplotlib updates
-run only on the main GUI thread.& .\.venv\Scripts\python.exe .\main.py
+run only on the main GUI thread.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import queue
 import sys
 import threading
@@ -34,19 +42,161 @@ except ImportError as exc:  # pragma: no cover - platform dependent
 FigureCanvasTkAgg = None
 Figure = None
 
+# Optional NumPy acceleration for real-time FFT analysis.
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional for parser-only self-test
+    np = None
+
 
 HEADER = b"\xA5\x5A"
 PACKET_LENGTH = 5
-DEFAULT_SAMPLE_RATE = 1953.125
+BITS_PER_UART_BYTE = 10  # 8-N-1 (1 start + 8 data + 1 stop)
+
+# Nominal hardware parameters matching cic_uart_demo.v
+DEFAULT_FS_IN = 1_000_000.0
+DEFAULT_CIC_N = 4
+DEFAULT_CIC_R = 16
+DEFAULT_CIC_M = 1
+DEFAULT_UART_SUBSAMPLE = 32
+DEFAULT_SAMPLE_RATE = DEFAULT_FS_IN / DEFAULT_CIC_R / DEFAULT_UART_SUBSAMPLE  # 1953.125 Hz
+
 DEFAULT_WINDOW_SECONDS = 0.05
 DISPLAY_WINDOW_OPTIONS_MS = (20, 50, 100, 250, 500, 1000)
 MAX_DISPLAY_HISTORY_SECONDS = 1.5
+
+FFT_ANALYSIS_SAMPLES = 1024
+MIN_FFT_SAMPLES = 128
+FFT_UPDATE_INTERVAL_S = 0.20
+FULL_SCALE_12BIT = 2048.0
 
 
 @dataclass(frozen=True)
 class ReceivedPacket:
     sample: int
     raw: bytes
+
+
+@dataclass(frozen=True)
+class SignalMetrics:
+    count: int
+    min_val: float
+    max_val: float
+    peak_amp: float
+    dc_offset: float
+    rms: float
+    freq_hz: Optional[float] = None
+    peak_dbfs: Optional[float] = None
+    freqs_hz: Optional[object] = None
+    spec_dbfs: Optional[object] = None
+    fft_len: int = 0
+
+
+def analyze_signal(
+    samples: list[int] | deque[int],
+    sample_rate: float,
+    compute_spectrum: bool = True,
+) -> Optional[SignalMetrics]:
+    """Compute real-time time-domain metrics and Hann-windowed FFT spectrum."""
+    if not samples:
+        return None
+
+    # Use up to FFT_ANALYSIS_SAMPLES most recent samples for consistent stats & FFT.
+    if len(samples) > FFT_ANALYSIS_SAMPLES:
+        window = list(samples)[-FFT_ANALYSIS_SAMPLES:]
+    else:
+        window = list(samples)
+
+    n_all = len(window)
+
+    if np is None:
+        min_v = float(min(window))
+        max_v = float(max(window))
+        dc = sum(window) / n_all
+        var = sum((v - dc) ** 2 for v in window) / n_all
+        return SignalMetrics(
+            count=n_all,
+            min_val=min_v,
+            max_val=max_v,
+            peak_amp=(max_v - min_v) / 2.0,
+            dc_offset=dc,
+            rms=math.sqrt(var),
+        )
+
+    arr = np.asarray(window, dtype=np.float64)
+    min_v = float(np.min(arr))
+    max_v = float(np.max(arr))
+    peak_amp = (max_v - min_v) / 2.0
+    dc = float(np.mean(arr))
+    ac = arr - dc
+    rms = float(np.sqrt(np.mean(ac * ac)))
+
+    freq_hz: Optional[float] = None
+    peak_dbfs: Optional[float] = None
+    freqs_hz = None
+    spec_dbfs = None
+    fft_len = 0
+
+    if compute_spectrum and n_all >= MIN_FFT_SAMPLES and sample_rate > 0:
+        fft_len = n_all
+        w = np.hanning(fft_len)
+        w_sum = float(np.sum(w))
+        # Hann-weighted mean suppresses partial-cycle leakage in DC offset estimate.
+        dc = float(np.sum(arr * w) / max(w_sum, 1e-12))
+        ac = arr - dc
+        rms = float(np.sqrt(np.sum((ac * ac) * w) / max(w_sum, 1e-12)))
+        spec = np.fft.rfft(ac * w)
+        mag = np.abs(spec)
+        amp_lsb = mag / max(w_sum / 2.0, 1e-12)
+        dbfs = 20.0 * np.log10(np.maximum(amp_lsb / FULL_SCALE_12BIT, 1e-6))
+        freqs = np.fft.rfftfreq(fft_len, d=1.0 / sample_rate)
+
+        freqs_hz = freqs
+        spec_dbfs = dbfs
+
+        if peak_amp >= 5.0 and len(mag) > 3:
+            k = 1 + int(np.argmax(mag[1:]))
+            delta = 0.0
+            if 1 <= k < len(dbfs) - 1:
+                y_l = float(dbfs[k - 1])
+                y_c = float(dbfs[k])
+                y_r = float(dbfs[k + 1])
+                denom = y_l - 2.0 * y_c + y_r
+                if abs(denom) > 1e-12:
+                    delta = max(-0.5, min(0.5, 0.5 * (y_l - y_r) / denom))
+            freq_hz = (k + delta) * (sample_rate / fft_len)
+            peak_dbfs = float(dbfs[k])
+
+    return SignalMetrics(
+        count=n_all,
+        min_val=min_v,
+        max_val=max_v,
+        peak_amp=peak_amp,
+        dc_offset=dc,
+        rms=rms,
+        freq_hz=freq_hz,
+        peak_dbfs=peak_dbfs,
+        freqs_hz=freqs_hz,
+        spec_dbfs=spec_dbfs,
+        fft_len=fft_len,
+    )
+
+
+def format_freq(freq_hz: float) -> str:
+    """Format frequency neatly with Hz / kHz / MHz units."""
+    if freq_hz >= 1_000_000.0:
+        return f"{freq_hz / 1_000_000.0:.3f} MHz"
+    if freq_hz >= 1_000.0:
+        return f"{freq_hz / 1_000.0:.2f} kHz"
+    return f"{freq_hz:.2f} Hz"
+
+
+def format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
 class PacketParser:
@@ -119,10 +269,18 @@ class CICUARTVisualizer:
         baud_rate: int,
         sample_rate: float,
         window_seconds: float,
+        fs_in: float = DEFAULT_FS_IN,
+        decimation: int = DEFAULT_CIC_R,
+        uart_div: int = DEFAULT_UART_SUBSAMPLE,
     ) -> None:
         self.root = root
         self.sample_rate = sample_rate
+        self.nominal_fs_in = fs_in
+        self.decimation = decimation
+        self.uart_div = uart_div
+        self.nominal_fs_out = fs_in / max(decimation, 1)
         self.window_seconds = window_seconds
+        self.current_baud = baud_rate
 
         self.serial_obj = None
         self.reader_thread: Optional[threading.Thread] = None
@@ -140,21 +298,27 @@ class CICUARTVisualizer:
 
         # The queue separates serial reception from GUI rendering.
         self.packet_queue: queue.Queue[ReceivedPacket] = queue.Queue(maxsize=50000)
-        # Keep enough history for the largest selectable display window.
-        # The plot shows only the selected recent interval.
-        max_history = max(100, int(self.sample_rate * MAX_DISPLAY_HISTORY_SECONDS))
+        # Keep enough history for both the largest time window and the FFT window.
+        max_history = max(
+            FFT_ANALYSIS_SAMPLES,
+            int(self.sample_rate * MAX_DISPLAY_HISTORY_SECONDS),
+        )
         self.sample_history: deque[int] = deque(maxlen=max_history)
 
         self.connected = False
+        self.connect_time: Optional[float] = None
+        self.paused = False
         self.last_sample: Optional[int] = None
         self.last_raw_packet = "—"
         self.rate_last_time = time.monotonic()
         self.rate_last_count = 0
         self.current_rate = 0.0
+        self.last_fft_update = 0.0
+        self.last_metrics: Optional[SignalMetrics] = None
 
-        self.root.title("CIC UART Monitor – Real-time Visualizer")
-        self.root.geometry("1120x780")
-        self.root.minsize(900, 650)
+        self.root.title("CIC UART Monitor — Real-time DSP Visualizer")
+        self.root.geometry("1220x860")
+        self.root.minsize(980, 700)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self._build_interface(initial_port, baud_rate)
@@ -175,41 +339,53 @@ class CICUARTVisualizer:
         except tk.TclError:
             pass
 
-        style.configure("Title.TLabel", font=("Segoe UI", 17, "bold"))
-        style.configure("MetricValue.TLabel", font=("Segoe UI", 15, "bold"))
-        style.configure("MetricName.TLabel", font=("Segoe UI", 9))
+        style.configure("Title.TLabel", font=("Segoe UI", 16, "bold"))
+        style.configure("MetricValue.TLabel", font=("Segoe UI", 13, "bold"))
+        style.configure("MetricValueSmall.TLabel", font=("Segoe UI", 12, "bold"))
+        style.configure("MetricName.TLabel", font=("Segoe UI", 8))
+        style.configure("MetricSub.TLabel", font=("Segoe UI", 8), foreground="#64748B")
         style.configure("Status.TLabel", font=("Segoe UI", 10, "bold"))
+        style.configure("LinkMeta.TLabel", font=("Consolas", 9), foreground="#334155")
 
-        outer = ttk.Frame(self.root, padding=12)
+        outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill=tk.BOTH, expand=True)
 
+        # Header bar
         header = ttk.Frame(outer)
-        header.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(header, text="CIC UART Monitor", style="Title.TLabel").pack(side=tk.LEFT)
+        header.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(
             header,
-            text="A5 5A | DATA | XOR",
-            font=("Consolas", 10),
+            text="CIC UART Monitor — Real-time DSP Visualizer",
+            style="Title.TLabel",
+        ).pack(side=tk.LEFT)
+        ttk.Label(
+            header,
+            text=(
+                f"CIC: N={DEFAULT_CIC_N}, R={self.decimation}, M={DEFAULT_CIC_M} (12→28→12b)"
+                f"  |  A5 5A DATA XOR  |  8-N-1"
+            ),
+            font=("Consolas", 9),
+            foreground="#475569",
         ).pack(side=tk.RIGHT, padx=4)
 
-        # Connection controls.
-        connection = ttk.LabelFrame(outer, text="Serial connection", padding=10)
-        connection.pack(fill=tk.X, pady=(0, 10))
+        # Connection controls + Uptime & UART load
+        connection = ttk.LabelFrame(outer, text="Serial connection", padding=8)
+        connection.pack(fill=tk.X, pady=(0, 8))
 
         ttk.Label(connection, text="COM port").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.port_var = tk.StringVar(value=initial_port or "")
         self.port_combo = ttk.Combobox(
             connection,
             textvariable=self.port_var,
-            width=16,
+            width=14,
             state="readonly",
         )
-        self.port_combo.grid(row=0, column=1, padx=(0, 10), sticky="w")
+        self.port_combo.grid(row=0, column=1, padx=(0, 8), sticky="w")
 
         self.refresh_button = ttk.Button(
             connection, text="Refresh", command=self.refresh_ports
         )
-        self.refresh_button.grid(row=0, column=2, padx=(0, 16))
+        self.refresh_button.grid(row=0, column=2, padx=(0, 14))
 
         ttk.Label(connection, text="Baud rate").grid(row=0, column=3, sticky="w", padx=(0, 6))
         self.baud_var = tk.StringVar(value=str(baud_rate))
@@ -217,9 +393,9 @@ class CICUARTVisualizer:
             connection,
             textvariable=self.baud_var,
             values=("9600", "19200", "38400", "57600", "115200", "230400", "460800"),
-            width=12,
+            width=10,
         )
-        self.baud_combo.grid(row=0, column=4, padx=(0, 12), sticky="w")
+        self.baud_combo.grid(row=0, column=4, padx=(0, 10), sticky="w")
 
         self.connect_button = ttk.Button(
             connection, text="Connect", command=self.connect_serial
@@ -234,63 +410,106 @@ class CICUARTVisualizer:
             foreground="#B45309",
         )
         self.status_label.grid(row=0, column=6, sticky="w")
+
+        self.uptime_var = tk.StringVar(value="Uptime: 00:00:00")
+        self.uart_load_var = tk.StringVar(value="UART Load: 0.0%")
+        ttk.Label(connection, textvariable=self.uart_load_var, style="LinkMeta.TLabel").grid(
+            row=0, column=7, padx=(12, 12), sticky="e"
+        )
+        ttk.Label(connection, textvariable=self.uptime_var, style="LinkMeta.TLabel").grid(
+            row=0, column=8, sticky="e"
+        )
         connection.columnconfigure(6, weight=1)
 
-        # Live statistics.
-        metrics = ttk.LabelFrame(outer, text="Live statistics", padding=8)
-        metrics.pack(fill=tk.X, pady=(0, 10))
+        # Panel 1: CIC System & Real-time Signal Parameters
+        dsp_frame = ttk.LabelFrame(
+            outer,
+            text="CIC System & Real-time Signal Parameters",
+            padding=6,
+        )
+        dsp_frame.pack(fill=tk.X, pady=(0, 8))
+
+        self.dsp_vars: dict[str, tk.StringVar] = {}
+        self.dsp_sub_vars: dict[str, tk.StringVar] = {}
+        dsp_specs = [
+            ("fs_in", "Fs_in (Input rate)", f"{format_freq(self.nominal_fs_in)} (nom)", f"nom: {format_freq(self.nominal_fs_in)}", "#0F172A"),
+            ("fs_out", f"Fs_out CIC (÷{self.decimation})", f"{format_freq(self.nominal_fs_out)} (nom)", f"nom: {format_freq(self.nominal_fs_out)}", "#0F172A"),
+            ("uart_rate", f"UART Stream (÷{self.uart_div})", "0.0 pkt/s", f"nom: {self.sample_rate:,.1f} Hz", "#0F172A"),
+            ("sig_freq", "Signal Freq (FFT)", "—", "wait ≥128 samples", "#1D4ED8"),
+            ("peak", "Peak / Min–Max", "—", "range: —", "#087F5B"),
+            ("rms", "RMS / DC Offset", "—", "DC: —", "#087F5B"),
+        ]
+
+        for col, (key, label, init_val, init_sub, color) in enumerate(dsp_specs):
+            cell = ttk.Frame(dsp_frame, padding=(8, 2))
+            cell.grid(row=0, column=col, sticky="nsew")
+            ttk.Label(cell, text=label, style="MetricName.TLabel").pack(anchor="w")
+            val_var = tk.StringVar(value=init_val)
+            sub_var = tk.StringVar(value=init_sub)
+            self.dsp_vars[key] = val_var
+            self.dsp_sub_vars[key] = sub_var
+            ttk.Label(
+                cell,
+                textvariable=val_var,
+                style="MetricValue.TLabel",
+                foreground=color,
+            ).pack(anchor="w")
+            ttk.Label(cell, textvariable=sub_var, style="MetricSub.TLabel").pack(anchor="w")
+            dsp_frame.columnconfigure(col, weight=1)
+
+        # Panel 2: Link Integrity & Packet Statistics
+        metrics = ttk.LabelFrame(outer, text="Link Integrity & Packet Statistics", padding=6)
+        metrics.pack(fill=tk.X, pady=(0, 8))
 
         self.metric_vars: dict[str, tk.StringVar] = {}
         metric_specs = [
             ("packets", "Valid packets", "0"),
-            ("rate", "Packet rate", "0.0 pkt/s"),
             ("sample", "Latest sample", "—"),
             ("checksum", "Checksum errors", "0"),
             ("format", "Format errors", "0"),
             ("discarded", "Discarded bytes", "0"),
             ("queue_drops", "GUI queue drops", "0"),
+            ("raw_hex", "Last frame (hex)", "—"),
         ]
 
         for column, (key, label, initial) in enumerate(metric_specs):
-            cell = ttk.Frame(metrics, padding=(8, 3))
+            cell = ttk.Frame(metrics, padding=(8, 1))
             cell.grid(row=0, column=column, sticky="nsew")
             ttk.Label(cell, text=label, style="MetricName.TLabel").pack(anchor="w")
             variable = tk.StringVar(value=initial)
             self.metric_vars[key] = variable
-            ttk.Label(cell, textvariable=variable, style="MetricValue.TLabel").pack(anchor="w")
-            metrics.columnconfigure(column, weight=1)
+            style_name = "MetricValueSmall.TLabel"
+            font_override = ("Consolas", 11, "bold") if key == "raw_hex" else None
+            lbl = ttk.Label(cell, textvariable=variable, style=style_name)
+            if font_override:
+                lbl.configure(font=font_override)
+            lbl.pack(anchor="w")
+            metrics.columnconfigure(column, weight=2 if key == "raw_hex" else 1)
 
-        # Plot area.
-        plot_frame = ttk.LabelFrame(outer, text="Real-time waveform", padding=8)
+        # Plots Area
+        plot_frame = ttk.LabelFrame(outer, text="Real-time Signal Analysis", padding=6)
         plot_frame.pack(fill=tk.BOTH, expand=True)
 
-        self.figure = Figure(figsize=(10, 4.8), dpi=100, tight_layout=True)
-        self.axes = self.figure.add_subplot(111)
-        self.axes.set_title("Recent CIC output samples", pad=10, fontsize=12, fontweight="semibold")
-        self.axes.set_xlabel("Time before latest sample (ms)")
-        self.axes.set_ylabel("Amplitude (signed 12-bit LSB)")
-        self.axes.set_xlim(-self.window_seconds * 1000.0, 0)
-        self.axes.set_ylim(-1100, 1100)
-        self.axes.set_yticks(range(-1000, 1001, 250))
-        self.axes.grid(True, which="major", alpha=0.24, linewidth=0.7)
-        self.axes.axhline(0, color="#64748B", linewidth=0.9, alpha=0.65)
-        (self.signal_line,) = self.axes.plot(
-            [], [],
-            color="#087F5B",
-            linewidth=1.0,
-            marker="o",
-            markersize=2.4,
-            markeredgewidth=0,
-            antialiased=True,
-        )
+        self.show_fft_var = tk.BooleanVar(value=True)
+        self.autoscale_var = tk.BooleanVar(value=False)
 
+        self.figure = Figure(figsize=(11, 5.4), dpi=100)
         self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
         self.canvas_widget = self.canvas.get_tk_widget()
         self.canvas_widget.pack(fill=tk.BOTH, expand=True)
+
+        self.axes = None
+        self.fft_axes = None
+        self.signal_line = None
+        self.fft_line = None
+        self.fft_peak_marker = None
+        self.fft_peak_text = None
+        self._configure_axes()
         self.canvas.draw()
 
+        # Controls bar
         plot_controls = ttk.Frame(plot_frame)
-        plot_controls.pack(fill=tk.X, pady=(7, 0))
+        plot_controls.pack(fill=tk.X, pady=(6, 0))
 
         ttk.Label(plot_controls, text="Time window:").pack(side=tk.LEFT, padx=(2, 5))
         initial_window = self._window_label(self.window_seconds)
@@ -302,16 +521,31 @@ class CICUARTVisualizer:
             plot_controls,
             textvariable=self.window_var,
             values=window_values,
-            width=10,
+            width=9,
             state="readonly",
         )
         self.window_combo.pack(side=tk.LEFT, padx=(0, 12))
         self.window_combo.bind("<<ComboboxSelected>>", self.on_window_change)
 
+        ttk.Checkbutton(
+            plot_controls,
+            text="Show live FFT",
+            variable=self.show_fft_var,
+            command=self.toggle_fft,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Checkbutton(
+            plot_controls,
+            text="Auto-scale Y",
+            variable=self.autoscale_var,
+            command=self.toggle_autoscale,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
         self.plot_info_var = tk.StringVar()
         ttk.Label(
             plot_controls,
             textvariable=self.plot_info_var,
+            foreground="#475569",
         ).pack(side=tk.LEFT)
         self._update_plot_info()
 
@@ -319,14 +553,105 @@ class CICUARTVisualizer:
             plot_controls,
             text="Clear plot",
             command=self.clear_plot,
-        ).pack(side=tk.RIGHT)
+        ).pack(side=tk.RIGHT, padx=(6, 0))
 
-        footer = ttk.Label(
-            outer,
-            text="Packet: A5 5A DATA_LOW DATA_HIGH XOR  |  UART: 8-N-1",
-            foreground="#666666",
+        self.pause_button = ttk.Button(
+            plot_controls,
+            text="Pause",
+            command=self.toggle_pause,
         )
-        footer.pack(fill=tk.X, pady=(7, 0))
+        self.pause_button.pack(side=tk.RIGHT)
+
+    def _configure_axes(self) -> None:
+        self.figure.clear()
+        if self.show_fft_var.get():
+            gs = self.figure.add_gridspec(2, 1, height_ratios=[1.25, 1.0], hspace=0.42)
+            self.axes = self.figure.add_subplot(gs[0])
+            self.fft_axes = self.figure.add_subplot(gs[1])
+            self.figure.subplots_adjust(left=0.075, right=0.98, top=0.93, bottom=0.095)
+        else:
+            self.axes = self.figure.add_subplot(111)
+            self.fft_axes = None
+            self.figure.subplots_adjust(left=0.075, right=0.98, top=0.92, bottom=0.11)
+
+        # Time-domain subplot
+        self.axes.set_title(
+            "Time-Domain Waveform (CIC Output)",
+            pad=6,
+            fontsize=10.5,
+            fontweight="bold",
+        )
+        self.axes.set_xlabel("Time before latest sample (ms)", fontsize=9)
+        self.axes.set_ylabel("Amplitude (12-bit LSB)", fontsize=9)
+        self.axes.set_xlim(-self.window_seconds * 1000.0, 0)
+        self.axes.set_ylim(-1150, 1150)
+        self.axes.set_yticks(range(-1000, 1001, 250))
+        self.axes.grid(True, which="major", alpha=0.25, linewidth=0.7)
+        self.axes.axhline(0, color="#64748B", linewidth=0.9, alpha=0.65)
+        (self.signal_line,) = self.axes.plot(
+            [],
+            [],
+            color="#087F5B",
+            linewidth=1.1,
+            marker="o",
+            markersize=2.3,
+            markeredgewidth=0,
+            antialiased=True,
+        )
+
+        # Frequency-domain FFT subplot
+        if self.fft_axes is not None:
+            nyquist = self.sample_rate / 2.0
+            self.fft_axes.set_title(
+                f"Live FFT Spectrum (Hann Window, up to {FFT_ANALYSIS_SAMPLES} pts)",
+                pad=6,
+                fontsize=10.5,
+                fontweight="bold",
+            )
+            self.fft_axes.set_xlabel(
+                f"Frequency (Hz)  [Nyquist = {nyquist:.1f} Hz]",
+                fontsize=9,
+            )
+            self.fft_axes.set_ylabel("Magnitude (dBFS)", fontsize=9)
+            self.fft_axes.set_xlim(0, nyquist)
+            self.fft_axes.set_ylim(-100, 5)
+            self.fft_axes.grid(True, which="major", alpha=0.25, linewidth=0.7)
+            (self.fft_line,) = self.fft_axes.plot(
+                [],
+                [],
+                color="#1D4ED8",
+                linewidth=1.1,
+                antialiased=True,
+            )
+            (self.fft_peak_marker,) = self.fft_axes.plot(
+                [],
+                [],
+                marker="o",
+                color="#DC2626",
+                markersize=6,
+                linestyle="None",
+                zorder=6,
+            )
+            self.fft_peak_text = self.fft_axes.text(
+                0.985,
+                0.90,
+                "Peak: —",
+                transform=self.fft_axes.transAxes,
+                ha="right",
+                va="top",
+                fontsize=8.8,
+                fontfamily="monospace",
+                bbox=dict(
+                    boxstyle="round,pad=0.35",
+                    facecolor="#F8FAFC",
+                    edgecolor="#94A3B8",
+                    alpha=0.95,
+                ),
+            )
+        else:
+            self.fft_line = None
+            self.fft_peak_marker = None
+            self.fft_peak_text = None
 
     # ------------------------------------------------------------------
     # Serial ports
@@ -403,6 +728,7 @@ class CICUARTVisualizer:
             return
 
         self.serial_obj = ser
+        self.current_baud = baud
         self.stop_event.clear()
 
         with self.stats_lock:
@@ -420,11 +746,17 @@ class CICUARTVisualizer:
         self.sample_history.clear()
         self.last_sample = None
         self.last_raw_packet = "—"
+        self.last_metrics = None
         self.current_rate = 0.0
         self.rate_last_time = time.monotonic()
         self.rate_last_count = 0
+        self.last_fft_update = 0.0
+        self.connect_time = time.monotonic()
+        self.paused = False
+        self.pause_button.configure(text="Pause")
         self._refresh_metrics()
-        self._redraw_plot()
+        self._redraw_waveform()
+        self._redraw_fft()
 
         self.connected = True
         self.connect_button.configure(text="Disconnect")
@@ -460,6 +792,8 @@ class CICUARTVisualizer:
         self.reader_thread = None
 
         self.connected = False
+        self.connect_time = None
+        self.current_rate = 0.0
         self.connect_button.configure(text="Connect")
         self.port_combo.configure(state="readonly")
         self.baud_combo.configure(state="normal")
@@ -500,7 +834,6 @@ class CICUARTVisualizer:
         finally:
             with self.stats_lock:
                 self.reader_stats["finished"] = True
-                # Capture final parser counters before leaving the reader thread.
                 self.reader_stats["valid_packets"] = parser.valid_packets
                 self.reader_stats["checksum_errors"] = parser.checksum_errors
                 self.reader_stats["format_errors"] = parser.format_errors
@@ -516,18 +849,18 @@ class CICUARTVisualizer:
         new_data = False
         drained = 0
 
-        # Drain all currently queued packets. At the target rate, this is
-        # normally around 100 samples per 50 ms GUI update.
+        # Always drain the queue to avoid buffer buildup even while paused.
         while drained < 20000:
             try:
                 packet = self.packet_queue.get_nowait()
             except queue.Empty:
                 break
 
-            self.sample_history.append(packet.sample)
-            self.last_sample = packet.sample
-            self.last_raw_packet = " ".join(f"{byte:02X}" for byte in packet.raw)
-            new_data = True
+            if not self.paused:
+                self.sample_history.append(packet.sample)
+                self.last_sample = packet.sample
+                self.last_raw_packet = " ".join(f"{byte:02X}" for byte in packet.raw)
+                new_data = True
             drained += 1
 
         now = time.monotonic()
@@ -541,10 +874,25 @@ class CICUARTVisualizer:
             self.rate_last_count = stats["valid_packets"]
             self.rate_last_time = now
 
-        self._refresh_metrics(stats)
+        if not self.paused:
+            fft_due = (now - self.last_fft_update) >= FFT_UPDATE_INTERVAL_S
+            if self.sample_history and (new_data or self.last_metrics is None) and fft_due:
+                self.last_metrics = analyze_signal(
+                    self.sample_history,
+                    self.sample_rate,
+                    compute_spectrum=True,
+                )
+                self.last_fft_update = now
+                self._redraw_fft()
+                self._update_plot_info()
 
-        if new_data:
-            self._redraw_plot()
+            self._refresh_metrics(stats)
+
+            if new_data:
+                self._redraw_waveform()
+        else:
+            # Keep link health / uptime fresh even when display is paused.
+            self._refresh_link_meta()
 
         if stats["error"] and self.connected:
             error_text = stats["error"]
@@ -554,13 +902,64 @@ class CICUARTVisualizer:
 
         self.root.after(50, self.update_gui)
 
+    def _refresh_link_meta(self) -> None:
+        if self.connect_time is not None:
+            self.uptime_var.set(f"Uptime: {format_uptime(time.monotonic() - self.connect_time)}")
+        else:
+            self.uptime_var.set("Uptime: 00:00:00")
+
+        max_pkt_rate = self.current_baud / (PACKET_LENGTH * BITS_PER_UART_BYTE)
+        load_pct = (self.current_rate / max_pkt_rate * 100.0) if max_pkt_rate > 0 else 0.0
+        self.uart_load_var.set(f"UART Load: {load_pct:.1f}%")
+
     def _refresh_metrics(self, stats: Optional[dict] = None) -> None:
         if stats is None:
             with self.stats_lock:
                 stats = dict(self.reader_stats)
 
+        self._refresh_link_meta()
+
+        # System frequencies (live derived from packet rate when active, else nominal)
+        if self.current_rate > 10.0:
+            eff_fs_out = self.current_rate * self.uart_div
+            eff_fs_in = eff_fs_out * self.decimation
+            self.dsp_vars["fs_in"].set(format_freq(eff_fs_in))
+            self.dsp_vars["fs_out"].set(format_freq(eff_fs_out))
+        else:
+            self.dsp_vars["fs_in"].set(f"{format_freq(self.nominal_fs_in)} (nom)")
+            self.dsp_vars["fs_out"].set(f"{format_freq(self.nominal_fs_out)} (nom)")
+        self.dsp_vars["uart_rate"].set(f"{self.current_rate:,.1f} pkt/s")
+
+        # Real-time DSP signal parameters
+        m = self.last_metrics
+        if m is not None:
+            if m.freq_hz is not None:
+                self.dsp_vars["sig_freq"].set(format_freq(m.freq_hz))
+                if m.peak_dbfs is not None:
+                    self.dsp_sub_vars["sig_freq"].set(f"{m.peak_dbfs:.1f} dBFS | {m.fft_len} pts")
+                else:
+                    self.dsp_sub_vars["sig_freq"].set(f"{m.fft_len} pts")
+            else:
+                self.dsp_vars["sig_freq"].set("—")
+                if m.count < MIN_FFT_SAMPLES:
+                    self.dsp_sub_vars["sig_freq"].set(f"wait ({m.count}/{MIN_FFT_SAMPLES})")
+                else:
+                    self.dsp_sub_vars["sig_freq"].set("low amplitude / DC")
+
+            self.dsp_vars["peak"].set(f"±{m.peak_amp:.0f} LSB")
+            self.dsp_sub_vars["peak"].set(f"{m.min_val:.0f} .. {m.max_val:.0f} LSB")
+            self.dsp_vars["rms"].set(f"{m.rms:.1f} LSB")
+            self.dsp_sub_vars["rms"].set(f"DC: {m.dc_offset:+.1f} LSB")
+        else:
+            self.dsp_vars["sig_freq"].set("—")
+            self.dsp_sub_vars["sig_freq"].set(f"wait ≥{MIN_FFT_SAMPLES} samples")
+            self.dsp_vars["peak"].set("—")
+            self.dsp_sub_vars["peak"].set("range: —")
+            self.dsp_vars["rms"].set("—")
+            self.dsp_sub_vars["rms"].set("DC: —")
+
+        # Link counters
         self.metric_vars["packets"].set(f"{stats['valid_packets']:,}")
-        self.metric_vars["rate"].set(f"{self.current_rate:,.1f} pkt/s")
         self.metric_vars["sample"].set(
             f"{self.last_sample:d}" if self.last_sample is not None else "—"
         )
@@ -568,25 +967,71 @@ class CICUARTVisualizer:
         self.metric_vars["format"].set(f"{stats['format_errors']:,}")
         self.metric_vars["discarded"].set(f"{stats['discarded_bytes']:,}")
         self.metric_vars["queue_drops"].set(f"{stats['queue_drops']:,}")
+        self.metric_vars["raw_hex"].set(self.last_raw_packet)
 
-    def _redraw_plot(self) -> None:
+    def _redraw_waveform(self) -> None:
         values = list(self.sample_history)
         if not values:
             self.signal_line.set_data([], [])
+            if not self.autoscale_var.get():
+                self.axes.set_ylim(-1150, 1150)
+                self.axes.set_yticks(range(-1000, 1001, 250))
             self.canvas.draw_idle()
             return
 
         count = len(values)
-        x_values = [
-            (index - count + 1) / self.sample_rate
+        x_values_ms = [
+            ((index - count + 1) / self.sample_rate) * 1000.0
             for index in range(count)
         ]
-
-        # Convert sample indices to milliseconds. The deque contains the
-        # most recent samples; the x-axis ends at the newest sample (0 ms).
-        x_values_ms = [x * 1000.0 for x in x_values]
         self.signal_line.set_data(x_values_ms, values)
         self.axes.set_xlim(-self.window_seconds * 1000.0, 0)
+
+        if self.autoscale_var.get():
+            vis_count = max(2, int(self.window_seconds * self.sample_rate) + 2)
+            vis_vals = values[-vis_count:]
+            lo = min(vis_vals)
+            hi = max(vis_vals)
+            span = max(hi - lo, 20.0)
+            pad = span * 0.15
+            self.axes.set_ylim(lo - pad, hi + pad)
+            self.axes.yaxis.set_major_locator(
+                __import__("matplotlib.ticker", fromlist=["MaxNLocator"]).MaxNLocator(nbins=6)
+            )
+        else:
+            self.axes.set_ylim(-1150, 1150)
+            self.axes.set_yticks(range(-1000, 1001, 250))
+
+        self.canvas.draw_idle()
+
+    def _redraw_fft(self) -> None:
+        if self.fft_axes is None or self.fft_line is None:
+            return
+
+        m = self.last_metrics
+        if m is None or m.freqs_hz is None or m.spec_dbfs is None:
+            self.fft_line.set_data([], [])
+            self.fft_peak_marker.set_data([], [])
+            self.fft_peak_text.set_text("Peak: —")
+            self.canvas.draw_idle()
+            return
+
+        self.fft_line.set_data(m.freqs_hz, m.spec_dbfs)
+        if m.freq_hz is not None and m.peak_dbfs is not None:
+            self.fft_peak_marker.set_data([m.freq_hz], [m.peak_dbfs])
+            self.fft_peak_text.set_text(
+                f"Peak: {format_freq(m.freq_hz)} | {m.peak_dbfs:.1f} dBFS"
+            )
+        else:
+            self.fft_peak_marker.set_data([], [])
+            self.fft_peak_text.set_text("Peak: — (low signal)")
+
+        self.fft_axes.set_title(
+            f"Live FFT Spectrum (Hann Window, {m.fft_len} pts)",
+            pad=6,
+            fontsize=10.5,
+            fontweight="bold",
+        )
         self.canvas.draw_idle()
 
     @staticmethod
@@ -597,10 +1042,22 @@ class CICUARTVisualizer:
         return f"{milliseconds:g} ms"
 
     def _update_plot_info(self) -> None:
-        cycles = self.window_seconds * 100.0
+        ref_freq = (
+            self.last_metrics.freq_hz
+            if (self.last_metrics is not None and self.last_metrics.freq_hz is not None)
+            else 100.0
+        )
+        cycles = self.window_seconds * ref_freq
+        fft_pts = (
+            self.last_metrics.fft_len
+            if (self.last_metrics is not None and self.last_metrics.fft_len > 0)
+            else 0
+        )
+        fft_text = f"FFT: {fft_pts} pts" if fft_pts else f"FFT: wait ≥{MIN_FFT_SAMPLES}"
         self.plot_info_var.set(
             f"{self.sample_rate:.1f} samples/s  |  "
-            f"{self.window_seconds * 1000.0:g} ms  (~{cycles:.1f} cycles at 100 Hz)"
+            f"{self.window_seconds * 1000.0:g} ms (~{cycles:.1f} cycles @ {ref_freq:.1f} Hz)  |  "
+            f"{fft_text}"
         )
 
     def on_window_change(self, _event=None) -> None:
@@ -618,11 +1075,29 @@ class CICUARTVisualizer:
 
         self.window_seconds = milliseconds / 1000.0
         self._update_plot_info()
-        self._redraw_plot()
+        self._redraw_waveform()
+
+    def toggle_fft(self) -> None:
+        self._configure_axes()
+        self._redraw_waveform()
+        self._redraw_fft()
+        self.canvas.draw_idle()
+
+    def toggle_autoscale(self) -> None:
+        self._redraw_waveform()
+
+    def toggle_pause(self) -> None:
+        self.paused = not self.paused
+        self.pause_button.configure(text="Resume" if self.paused else "Pause")
 
     def clear_plot(self) -> None:
         self.sample_history.clear()
-        self._redraw_plot()
+        self.last_metrics = None
+        self.last_fft_update = 0.0
+        self._refresh_metrics()
+        self._update_plot_info()
+        self._redraw_waveform()
+        self._redraw_fft()
 
     def _clear_pending_queue(self) -> None:
         while True:
@@ -637,7 +1112,7 @@ class CICUARTVisualizer:
 
 
 # -----------------------------------------------------------------------------
-# Parser self-test (does not require a serial port or GUI window)
+# Self-test (does not require a serial port or GUI window)
 # -----------------------------------------------------------------------------
 def make_test_packet(sample: int) -> bytes:
     if not -2048 <= sample <= 2047:
@@ -650,6 +1125,7 @@ def make_test_packet(sample: int) -> bytes:
 
 
 def run_self_test() -> int:
+    # 1. Packet parser test
     expected = [0, 297, 584, 2047, -1, -123, -2048]
     valid_frames = b"".join(make_test_packet(value) for value in expected)
     bad = bytearray(make_test_packet(1234))
@@ -683,13 +1159,43 @@ def run_self_test() -> int:
     print(f"Valid packets   : {parser.valid_packets}")
     print(f"Checksum errors : {parser.checksum_errors}")
     print(f"Decoded samples : {actual}")
-    print("Sign extension : valid")
+    print("Sign extension  : valid")
+
+    # 2. Real-time DSP signal analyzer test (100 Hz sine @ 1953.125 Hz)
+    fs = DEFAULT_SAMPLE_RATE
+    f_test = 100.0
+    amp = 1000.0
+    synth = [
+        int(round(amp * math.sin(2.0 * math.pi * f_test * n / fs)))
+        for n in range(FFT_ANALYSIS_SAMPLES)
+    ]
+    metrics = analyze_signal(synth, fs, compute_spectrum=True)
+    if metrics is None:
+        print("[FAIL] Signal analyzer returned None")
+        return 1
+
+    assert 995.0 <= metrics.peak_amp <= 1005.0, f"Peak mismatch: {metrics.peak_amp}"
+    assert 695.0 <= metrics.rms <= 720.0, f"RMS mismatch: {metrics.rms}"
+    assert abs(metrics.dc_offset) <= 2.0, f"DC mismatch: {metrics.dc_offset}"
+    if np is not None:
+        assert metrics.freq_hz is not None and 99.8 <= metrics.freq_hz <= 100.2, (
+            f"Freq mismatch: {metrics.freq_hz}"
+        )
+        print("[PASS] Real-time DSP signal analyzer self-test")
+        print(
+            f"Freq={metrics.freq_hz:.2f} Hz | Peak=±{metrics.peak_amp:.1f} LSB | "
+            f"RMS={metrics.rms:.1f} LSB | DC={metrics.dc_offset:+.2f} LSB | "
+            f"Peak={metrics.peak_dbfs:.2f} dBFS"
+        )
+    else:
+        print("[PASS] Time-domain DSP self-test (numpy not installed; FFT skipped)")
+
     return 0
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Real-time GUI for the CIC UART packet stream."
+        description="Real-time DSP GUI for the CIC UART packet stream."
     )
     parser.add_argument("--port", help="Optional COM port to connect automatically, e.g. COM3")
     parser.add_argument("--baud", type=int, default=115200, help="UART baud rate (default: 115200)")
@@ -697,7 +1203,25 @@ def parse_args() -> argparse.Namespace:
         "--sample-rate",
         type=float,
         default=DEFAULT_SAMPLE_RATE,
-        help=f"Nominal sample rate in samples/s (default: {DEFAULT_SAMPLE_RATE})",
+        help=f"Nominal UART stream sample rate in samples/s (default: {DEFAULT_SAMPLE_RATE})",
+    )
+    parser.add_argument(
+        "--fs-in",
+        type=float,
+        default=DEFAULT_FS_IN,
+        help=f"Nominal CIC input sampling rate in Hz (default: {DEFAULT_FS_IN:g})",
+    )
+    parser.add_argument(
+        "--decimation",
+        type=int,
+        default=DEFAULT_CIC_R,
+        help=f"CIC decimation factor R (default: {DEFAULT_CIC_R})",
+    )
+    parser.add_argument(
+        "--uart-div",
+        type=int,
+        default=DEFAULT_UART_SUBSAMPLE,
+        help=f"UART display subsampling factor (default: {DEFAULT_UART_SUBSAMPLE})",
     )
     parser.add_argument(
         "--window",
@@ -708,7 +1232,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run parser self-test and exit without opening the GUI",
+        help="Run parser and DSP analyzer self-test and exit without opening the GUI",
     )
     args = parser.parse_args()
 
@@ -716,6 +1240,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--baud must be positive")
     if args.sample_rate <= 0:
         parser.error("--sample-rate must be positive")
+    if args.fs_in <= 0:
+        parser.error("--fs-in must be positive")
+    if args.decimation <= 0:
+        parser.error("--decimation must be positive")
+    if args.uart_div <= 0:
+        parser.error("--uart-div must be positive")
     if args.window <= 0:
         parser.error("--window must be positive")
     return args
@@ -737,7 +1267,7 @@ def main() -> int:
 
         FigureCanvasTkAgg = Canvas
         Figure = MatplotlibFigure
-    except ImportError as exc:
+    except ImportError:
         print(
             "Missing GUI dependency: matplotlib\n"
             "Install it with: python -m pip install matplotlib",
@@ -746,12 +1276,15 @@ def main() -> int:
         return 1
 
     root = tk.Tk()
-    app = CICUARTVisualizer(
+    CICUARTVisualizer(
         root=root,
         initial_port=args.port,
         baud_rate=args.baud,
         sample_rate=args.sample_rate,
         window_seconds=args.window,
+        fs_in=args.fs_in,
+        decimation=args.decimation,
+        uart_div=args.uart_div,
     )
     root.mainloop()
     return 0
