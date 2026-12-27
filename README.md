@@ -6,7 +6,9 @@ Thiết kế và kiểm chứng bộ lọc giảm tần **CIC (Cascaded Integrat
 
 ## Demo phần cứng (Arty A7-35T + UART Visualizer) 
 
-https://github.com/user-attachments/assets/e5e5b010-fe54-4c86-a63f-0547511ee126
+[![Demo phần cứng bộ lọc CIC trên Arty A7-35T + UART Visualizer](https://img.youtube.com/vi/few7uJSemjA/hqdefault.jpg)](https://www.youtube.com/watch?v=few7uJSemjA)
+
+Xem video trên YouTube: https://www.youtube.com/watch?v=few7uJSemjA
 
 ---
 
